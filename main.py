@@ -132,4 +132,187 @@ async def update_settings(data: SettingsUpdate):
     settings = {
         "default_rate_per_km": round(max(float(data.default_rate_per_km), 1.0), 2),
         "per_day_amount": round(max(float(data.per_day_amount), 0.0), 2),
-        "driver_allowance": round(max(float(
+        "driver_allowance": round(max(float(data.driver_allowance), 0.0), 2),
+        "min_one_way_km": round(max(float(data.min_one_way_km), 0.0), 2),
+    }
+    save_json(SETTINGS_FILE, settings)
+    await manager.broadcast({"type": "settings_update", "settings": settings})
+    return {"message": "Rate, Daily & Driver settings updated live!", "settings": settings}
+
+
+@app.get("/api/cars")
+def get_cars():
+    return {"cars": load_json(CARS_FILE, DEFAULT_CARS)}
+
+
+@app.post("/api/admin/cars/save")
+async def admin_save_car(
+    password: str = Form(...),
+    car_name: str = Form(...),
+    original_name: str = Form(""),
+    seats: str = Form("4+1 Seats"),
+    rate_per_km: float = Form(13.0),
+    photo: Optional[UploadFile] = File(None),
+):
+    if password.strip() != ADMIN_PASSWORD:
+        raise HTTPException(status_code=401, detail="Wrong admin password")
+
+    clean_name = car_name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Car name is required")
+
+    rate_val = round(max(float(rate_per_km), 1.0), 2)
+    rate_label = f"₹{int(rate_val) if rate_val.is_integer() else rate_val}/km"
+    cars = load_json(CARS_FILE, DEFAULT_CARS)
+
+    photo_url = None
+    if photo and photo.filename:
+        safe_name = clean_name.lower().replace(" ", "_")
+        ext = os.path.splitext(photo.filename)[1] or ".jpg"
+        filename = f"car_{safe_name}{ext}"
+        file_path = os.path.join(UPLOAD_DIR, filename)
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(photo.file, buffer)
+        photo_url = f"/uploads/{filename}?t={int(datetime.now().timestamp())}"
+
+    target_name = original_name.strip() or clean_name
+    found = False
+    for c in cars:
+        if c["name"].lower() == target_name.lower():
+            c["name"] = clean_name
+            c["seats"] = seats.strip() or c.get("seats", "4+1 Seats")
+            c["rate_per_km"] = rate_val
+            c["rate"] = rate_label
+            if photo_url is not None:
+                c["photo"] = photo_url
+            found = True
+            break
+
+    if not found:
+        cars.append({
+            "name": clean_name,
+            "seats": seats.strip() or "4+1 Seats",
+            "rate_per_km": rate_val,
+            "rate": rate_label,
+            "photo": photo_url or "",
+        })
+
+    save_json(CARS_FILE, cars)
+    await manager.broadcast({"type": "cars_update", "cars": cars})
+    action = "updated" if found else "added"
+    return {"message": f"'{clean_name}' ({rate_label}) {action}!", "cars": cars}
+
+
+@app.post("/api/admin/cars/delete")
+async def admin_delete_car(data: DeleteCar):
+    if data.password.strip() != ADMIN_PASSWORD:
+        raise HTTPException(status_code=401, detail="Wrong admin password")
+    cars = load_json(CARS_FILE, DEFAULT_CARS)
+    new_cars = [c for c in cars if c["name"].lower() != data.car_name.strip().lower()]
+    save_json(CARS_FILE, new_cars)
+    await manager.broadcast({"type": "cars_update", "cars": new_cars})
+    return {"message": f"'{data.car_name}' deleted.", "cars": new_cars}
+
+
+@app.post("/api/book")
+async def book_trip(data: TripBooking):
+    settings = load_json(SETTINGS_FILE, DEFAULT_SETTINGS)
+    cars = load_json(CARS_FILE, DEFAULT_CARS)
+    rate_per_km = get_rate_for_car(data.car_type, cars, settings)
+
+    days = max(int(data.trip_days or 1), 1)
+    min_km = float(settings.get("min_one_way_km", 100.0))
+    per_day_amount = float(settings.get("per_day_amount", 0.0))
+    driver_per_day = float(settings.get("driver_allowance", 400.0))
+
+    billed_km = data.distance_km * 2 if data.trip_type == "Round-Trip" else max(data.distance_km, min_km)
+    km_cost = billed_km * rate_per_km
+    daily_total = days * per_day_amount
+    driver_total = days * driver_per_day
+    total_fare = km_cost + daily_total + driver_total
+
+    clean_stops = [s.strip() for s in (data.visit_stops or []) if s.strip()]
+    maps_link = ""
+    if data.shared_lat is not None and data.shared_lng is not None:
+        maps_link = f"https://www.google.com/maps?q={data.shared_lat},{data.shared_lng}"
+
+    bookings = load_json(BOOKINGS_FILE, [])
+    next_id = max([b.get("id", 0) for b in bookings], default=0) + 1
+    booking = {
+        "id": next_id,
+        "customer_name": data.customer_name.strip(),
+        "phone": data.phone.strip(),
+        "address": data.address.strip(),
+        "pickup": data.pickup.strip(),
+        "visit_stops": clean_stops,
+        "drop": data.drop.strip(),
+        "trip_date": data.trip_date,
+        "trip_days": days,
+        "trip_type": data.trip_type,
+        "car_type": data.car_type,
+        "distance_km": round(data.distance_km, 1),
+        "billed_km": round(billed_km, 1),
+        "rate_per_km": rate_per_km,
+        "daily_total": round(daily_total, 2),
+        "driver_total": round(driver_total, 2),
+        "total_fare": round(total_fare, 2),
+        "maps_link": maps_link,
+        "status": "Pending",
+        "booked_at": datetime.now().strftime("%Y-%m-%d %I:%M:%S %p"),
+    }
+    bookings.append(booking)
+    save_json(BOOKINGS_FILE, bookings)
+
+    await manager.broadcast({"type": "new_booking", "booking": booking})
+    return {"message": "Your trip is booked!", "booking": booking}
+
+
+@app.post("/api/admin/bookings")
+def get_bookings(data: AdminLogin):
+    if data.password.strip() != ADMIN_PASSWORD:
+        raise HTTPException(status_code=401, detail="Wrong admin password")
+    return {"bookings": list(reversed(load_json(BOOKINGS_FILE, [])))}
+
+
+@app.post("/api/admin/bookings/{booking_id}/status")
+async def update_status(booking_id: int, data: StatusUpdate):
+    if data.password.strip() != ADMIN_PASSWORD:
+        raise HTTPException(status_code=401, detail="Wrong admin password")
+    bookings = load_json(BOOKINGS_FILE, [])
+    for b in bookings:
+        if b["id"] == booking_id:
+            b["status"] = data.status
+            save_json(BOOKINGS_FILE, bookings)
+            await manager.broadcast({
+                "type": "booking_status_update",
+                "booking": b
+            })
+            return {"ok": True, "booking": b}
+    raise HTTPException(status_code=404, detail="Booking not found")
+
+
+@app.post("/api/admin/bookings/{booking_id}/delete")
+async def delete_booking(booking_id: int, data: AdminLogin):
+    if data.password.strip() != ADMIN_PASSWORD:
+        raise HTTPException(status_code=401, detail="Wrong admin password")
+    bookings = load_json(BOOKINGS_FILE, [])
+    new_bookings = [b for b in bookings if b.get("id") != booking_id]
+    if len(new_bookings) == len(bookings):
+        raise HTTPException(status_code=404, detail="Booking not found")
+
+    save_json(BOOKINGS_FILE, new_bookings)
+    await manager.broadcast({
+        "type": "booking_deleted",
+        "booking_id": booking_id
+    })
+    return {"ok": True, "deleted_id": booking_id}
+
+
+@app.websocket("/ws/live")
+async def websocket_endpoint(websocket: WebSocket):
+    await manager.connect(websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        manager.disconnect(websocket)
