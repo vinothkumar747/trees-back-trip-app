@@ -316,7 +316,15 @@
 
       <div id="adminLoginBox">
         <label>Admin Password</label>
-        <input id="adminPassword" type="password" placeholder="Enter admin password" />
+        <input
+          id="adminPassword"
+          type="password"
+          name="admin_secret_key"
+          placeholder="Enter admin password"
+          autocomplete="new-password"
+          readonly
+          onfocus="this.removeAttribute('readonly');"
+        />
         <button type="button" class="btn-dark" onclick="unlockAdmin()">Unlock Admin Panel</button>
         <div id="adminError" class="error-text"></div>
       </div>
@@ -489,7 +497,6 @@
       });
     }
 
-    // லைவ் WebSocket இணைப்பு: எல்லா மாற்றங்களும் எல்லா ஸ்கிரீனிலும் உடனடியாகத் தெரியும்
     function connectLiveSocket() {
       const protocol = location.protocol === "https:" ? "wss" : "ws";
       const ws = new WebSocket(`${protocol}://${location.host}/ws/live`);
@@ -847,19 +854,28 @@
     }
 
     async function unlockAdmin() {
-      const pwd = document.getElementById("adminPassword").value.trim();
+      const pwdInput = document.getElementById("adminPassword");
+      const pwd = pwdInput.value.trim();
       const errBox = document.getElementById("adminError");
       errBox.textContent = "";
+
+      if (!pwd) {
+        errBox.textContent = "Please enter the admin password.";
+        return;
+      }
+
       const res = await fetch("/api/admin/bookings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password: pwd }),
       });
       if (!res.ok) {
-        errBox.textContent = "Wrong password! Use: adminffff";
+        pwdInput.value = "";
+        errBox.textContent = "Wrong password!";
         return;
       }
       activeAdminPassword = pwd;
+      pwdInput.value = "";
       document.getElementById("adminLoginBox").style.display = "none";
       document.getElementById("adminContent").style.display = "block";
       syncAdminSettingsInputs();
@@ -869,6 +885,10 @@
 
     function lockAdmin() {
       activeAdminPassword = "";
+      const pwdInput = document.getElementById("adminPassword");
+      pwdInput.value = "";
+      pwdInput.setAttribute("readonly", "readonly");
+      document.getElementById("adminError").textContent = "";
       document.getElementById("adminLoginBox").style.display = "block";
       document.getElementById("adminContent").style.display = "none";
     }
