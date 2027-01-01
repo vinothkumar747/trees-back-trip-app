@@ -73,6 +73,27 @@
       font-size: 12px;
     }
 
+    .db-badge {
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: bold;
+      margin-bottom: 10px;
+      text-align: center;
+    }
+    .db-badge.cloud { background: #dcfce7; color: #14532d; border: 1px solid #86efac; }
+    .db-badge.local { background: #ffedd5; color: #9a3412; border: 1px solid #fdba74; }
+
+    .route-status {
+      font-size: 12px;
+      font-weight: bold;
+      margin-top: 6px;
+      min-height: 16px;
+    }
+    .route-status.ok { color: #15803d; }
+    .route-status.loading { color: #1d4ed8; }
+    .route-status.err { color: #dc2626; }
+
     .viewer-360-box {
       margin-top: 14px;
       border: 1px solid #cbd5e1;
@@ -216,7 +237,7 @@
 <body>
   <header>
     <h1>Treesback Trip App</h1>
-    <p>Live Real-Time Sync • Admin Car &amp; Booking Delete • Auto Fare</p>
+    <p>Live Real-Time Sync • Permanent Cloud Storage • Auto City-to-City KM &amp; Fare</p>
   </header>
 
   <div class="container">
@@ -224,10 +245,10 @@
     <div class="panel">
       <h2>1. Car Selection Panel (360° View)</h2>
       <button type="button" class="car-open-btn" onclick="toggleCarList()">
-        🚗 Open Car Selection List
+        🚗 Show / Hide Car Selection List
       </button>
 
-      <div id="carListSection" style="display:none;">
+      <div id="carListSection" style="display:block;">
         <div id="carListContainer" class="car-list-grid"></div>
         <div class="viewer-360-box" id="viewer360Box" style="display:none;">
           <div id="selectedCarTitle" style="font-weight:bold; font-size:14px; margin-bottom:8px;"></div>
@@ -257,7 +278,7 @@
       <label>Address</label>
       <textarea id="address" rows="2" placeholder="Enter pickup address"></textarea>
 
-      <label>Select Route on Map (Pickup → Drop → Stops)</label>
+      <label>Select Route on Map (or Type City Names Below)</label>
       <div class="btn-row">
         <button type="button" id="modePickup" class="btn-mode active" onclick="setMapMode('pickup')">1. Set Pickup</button>
         <button type="button" id="modeDrop" class="btn-mode" onclick="setMapMode('drop')">2. Set Drop</button>
@@ -269,14 +290,19 @@
         📍 Allow GPS Access (Auto Set Pickup)
       </button>
 
-      <label>Pickup Location</label>
-      <input id="pickup" placeholder="Select on map or Allow GPS" />
+      <label>Pickup Location (City Name or Map)</label>
+      <input id="pickup" placeholder="e.g., Salem" oninput="scheduleRouteCalc()" onchange="calculateRouteByNames()" />
 
-      <label>Visit Stops (comma separated)</label>
-      <input id="visitStopsInput" placeholder="Optional stops" />
+      <label>Visit Stops (Optional — comma separated)</label>
+      <input id="visitStopsInput" placeholder="e.g., Bhavani, Sankari" oninput="scheduleRouteCalc()" onchange="calculateRouteByNames()" />
 
-      <label>Drop Location</label>
-      <input id="drop" placeholder="Select on map" />
+      <label>Drop Location (City Name or Map)</label>
+      <input id="drop" placeholder="e.g., Erode" oninput="scheduleRouteCalc()" onchange="calculateRouteByNames()" />
+
+      <button type="button" class="btn-blue" onclick="calculateRouteByNames()" style="margin-top:8px;">
+        📏 Auto Calculate Distance &amp; Amount
+      </button>
+      <div id="routeStatus" class="route-status"></div>
 
       <label>Trip Date</label>
       <input id="tripDate" type="date" />
@@ -330,6 +356,8 @@
       </div>
 
       <div id="adminContent" style="display:none;">
+        <div id="dbStatusBadge" class="db-badge local">Checking database status...</div>
+
         <!-- ADD / EDIT / DELETE CARS -->
         <div class="admin-upload-box">
           <h3 style="margin:0 0 6px 0; font-size:15px;" id="adminCarFormTitle">Add New Car</h3>
@@ -390,12 +418,15 @@
   <script>
     let carsData = [];
     let appSettings = { default_rate_per_km: 13, per_day_amount: 0, driver_allowance: 400, min_one_way_km: 100 };
+    let storageMode = "local_json";
     let selectedCarName = "";
     let isSpinning = true;
     let activeAdminPassword = "";
     let myBookingId = null;
     let sharedLat = null;
     let sharedLng = null;
+    let routeCalcTimer = null;
+    let lastRouteKey = "";
 
     const map = L.map("map").setView([11.35, 78.15], 8);
     L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png").addTo(map);
@@ -413,48 +444,108 @@
       document.getElementById("modeStop").classList.toggle("active", mode === "stop");
     }
 
-    function haversineKm(a, b) {
-      const toRad = (deg) => (deg * Math.PI) / 180;
-      const R = 6371;
-      const dLat = toRad(b.lat - a.lat);
-      const dLng = toRad(b.lng - a.lng);
-      const h =
-        Math.sin(dLat / 2) ** 2 +
-        Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
-      return 2 * R * Math.asin(Math.sqrt(h));
-    }
-
-    function updateRouteAndDistance() {
-      const pts = [];
-      if (pickupMarker) pts.push(pickupMarker.getLatLng());
-      stopMarkers.forEach((m) => pts.push(m.getLatLng()));
-      if (dropMarker) pts.push(dropMarker.getLatLng());
-
-      if (routeLine) map.removeLayer(routeLine);
-      if (pts.length >= 2) {
-        routeLine = L.polyline(pts, { color: "#15803d", weight: 4 }).addTo(map);
-        let total = 0;
-        for (let i = 0; i < pts.length - 1; i++) {
-          total += haversineKm(pts[i], pts[i + 1]);
-        }
-        document.getElementById("distance").value = total.toFixed(1);
-      }
-      updateFareCalculator();
-    }
-
-    function clearMapPoints() {
+    function clearMapLayersOnly() {
       if (pickupMarker) { map.removeLayer(pickupMarker); pickupMarker = null; }
       if (dropMarker) { map.removeLayer(dropMarker); dropMarker = null; }
       stopMarkers.forEach((m) => map.removeLayer(m));
       stopMarkers = [];
       if (routeLine) { map.removeLayer(routeLine); routeLine = null; }
+    }
+
+    function clearMapPoints() {
+      clearMapLayersOnly();
       sharedLat = null;
       sharedLng = null;
+      lastRouteKey = "";
       document.getElementById("pickup").value = "";
       document.getElementById("drop").value = "";
       document.getElementById("visitStopsInput").value = "";
+      document.getElementById("routeStatus").textContent = "";
+      document.getElementById("routeStatus").className = "route-status";
       setMapMode("pickup");
       updateFareCalculator();
+    }
+
+    // ஊர் பெயரை (எ.கா. Salem -> Erode) டைப் செய்த 1 வினாடியில் தானாக KM கணக்கிடும்
+    function scheduleRouteCalc() {
+      if (routeCalcTimer) clearTimeout(routeCalcTimer);
+      routeCalcTimer = setTimeout(() => {
+        const p = document.getElementById("pickup").value.trim();
+        const d = document.getElementById("drop").value.trim();
+        if (p.length >= 3 && d.length >= 3) {
+          calculateRouteByNames();
+        }
+      }, 900);
+    }
+
+    async function calculateRouteByNames(force = false) {
+      const pickup = document.getElementById("pickup").value.trim();
+      const drop = document.getElementById("drop").value.trim();
+      const rawStops = document.getElementById("visitStopsInput").value.trim();
+      const statusEl = document.getElementById("routeStatus");
+
+      if (!pickup || !drop) {
+        if (force) {
+          statusEl.className = "route-status err";
+          statusEl.textContent = "Please enter both Pickup and Drop locations.";
+        }
+        return;
+      }
+
+      const routeKey = `${pickup.toLowerCase()}|${rawStops.toLowerCase()}|${drop.toLowerCase()}`;
+      if (!force && routeKey === lastRouteKey) return;
+
+      statusEl.className = "route-status loading";
+      statusEl.textContent = "⏳ Calculating road distance...";
+
+      const visit_stops = rawStops
+        ? rawStops.split(",").map(s => s.trim()).filter(Boolean)
+        : [];
+
+      try {
+        const res = await fetch("/api/route-distance", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pickup, drop, visit_stops }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          statusEl.className = "route-status err";
+          statusEl.textContent = `❌ ${data.detail || "Location not found. Check spelling."}`;
+          return;
+        }
+
+        lastRouteKey = routeKey;
+        document.getElementById("distance").value = data.distance_km;
+        updateFareCalculator();
+
+        // மேப்பில் Pickup, Stops, Drop மார்க்கர்கள் & ரூட் கோடு வரைதல்
+        clearMapLayersOnly();
+        const pts = data.points || [];
+        if (pts.length >= 2) {
+          const first = pts[0];
+          const last = pts[pts.length - 1];
+          pickupMarker = L.marker([first.lat, first.lng]).addTo(map).bindPopup(`Pickup: ${first.label}`);
+          dropMarker = L.marker([last.lat, last.lng]).addTo(map).bindPopup(`Drop: ${last.label}`);
+
+          for (let i = 1; i < pts.length - 1; i++) {
+            const sm = L.marker([pts[i].lat, pts[i].lng]).addTo(map).bindPopup(`Stop ${i}: ${pts[i].label}`);
+            stopMarkers.push(sm);
+          }
+
+          if (data.route_coords && data.route_coords.length >= 2) {
+            routeLine = L.polyline(data.route_coords, { color: "#15803d", weight: 4 }).addTo(map);
+            map.fitBounds(routeLine.getBounds(), { padding: [25, 25] });
+          }
+        }
+
+        const labelChain = pts.map(p => p.label).join(" → ");
+        statusEl.className = "route-status ok";
+        statusEl.textContent = `✅ ${labelChain} (${data.distance_km} km)`;
+      } catch (err) {
+        statusEl.className = "route-status err";
+        statusEl.textContent = "❌ Could not calculate distance right now. Try again.";
+      }
     }
 
     map.on("click", (e) => {
@@ -477,10 +568,13 @@
         stopMarkers.push(m);
         const existing = document.getElementById("visitStopsInput").value.trim();
         document.getElementById("visitStopsInput").value = existing
-          ? `${existing}, Stop ${stopNumber}: ${coordText}`
-          : `Stop ${stopNumber}: ${coordText}`;
+          ? `${existing}, ${coordText}`
+          : coordText;
       }
-      updateRouteAndDistance();
+
+      if (document.getElementById("pickup").value.trim() && document.getElementById("drop").value.trim()) {
+        calculateRouteByNames(true);
+      }
     });
 
     function requestCustomerLocation() {
@@ -493,7 +587,9 @@
         map.setView([sharedLat, sharedLng], 13);
         document.getElementById("pickup").value = `${sharedLat.toFixed(5)}, ${sharedLng.toFixed(5)}`;
         setMapMode("drop");
-        updateRouteAndDistance();
+        if (document.getElementById("drop").value.trim()) {
+          calculateRouteByNames(true);
+        }
       });
     }
 
@@ -555,21 +651,38 @@
       }
     }
 
+    function updateDbBadge() {
+      const badge = document.getElementById("dbStatusBadge");
+      if (!badge) return;
+      if (storageMode === "mongodb") {
+        badge.className = "db-badge cloud";
+        badge.textContent = "✅ Permanent Cloud Database Connected (எப்போதும் அழியாது)";
+      } else {
+        badge.className = "db-badge local";
+        badge.textContent = "⚠️ Temporary Storage (Render-ல் MONGO_URI சேர்த்தால் மட்டுமே நிரந்தரமாக சேமிக்கும்)";
+      }
+    }
+
     async function loadInitialData() {
       const [carsRes, settingsRes] = await Promise.all([
-        fetch("/api/cars"),
-        fetch("/api/settings"),
+        fetch("/api/cars", { cache: "no-store" }),
+        fetch("/api/settings", { cache: "no-store" }),
       ]);
       if (settingsRes.ok) {
-        appSettings = await settingsRes.json();
+        const sData = await settingsRes.json();
+        appSettings = sData;
+        if (sData.storage) storageMode = sData.storage;
         syncAdminSettingsInputs();
       }
       if (carsRes.ok) {
-        carsData = (await carsRes.json()).cars;
+        const cData = await carsRes.json();
+        carsData = cData.cars || [];
+        if (cData.storage) storageMode = cData.storage;
         renderCarList();
         renderAdminCarsList();
         syncCarDropdown();
       }
+      updateDbBadge();
       updateFareCalculator();
     }
 
@@ -741,6 +854,32 @@
       img.classList.toggle("auto-spin", isSpinning);
     }
 
+    function compressImage(file) {
+      return new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          const img = new Image();
+          img.onload = () => {
+            const maxW = 900;
+            const scale = img.width > maxW ? maxW / img.width : 1;
+            const canvas = document.createElement("canvas");
+            canvas.width = Math.round(img.width * scale);
+            canvas.height = Math.round(img.height * scale);
+            canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+            canvas.toBlob(
+              (blob) => resolve(blob ? new File([blob], "car.jpg", { type: "image/jpeg" }) : file),
+              "image/jpeg",
+              0.8
+            );
+          };
+          img.onerror = () => resolve(file);
+          img.src = e.target.result;
+        };
+        reader.onerror = () => resolve(file);
+        reader.readAsDataURL(file);
+      });
+    }
+
     async function saveRateSettings() {
       const msg = document.getElementById("adminSettingsMsg");
       const payload = {
@@ -779,6 +918,7 @@
         return;
       }
 
+      msg.textContent = "Saving car...";
       const fd = new FormData();
       fd.append("password", activeAdminPassword);
       fd.append("original_name", originalName);
@@ -786,7 +926,8 @@
       fd.append("seats", seats);
       fd.append("rate_per_km", rateKm);
       if (fileInput.files.length) {
-        fd.append("photo", fileInput.files[0]);
+        const compressed = await compressImage(fileInput.files[0]);
+        fd.append("photo", compressed);
       }
 
       const res = await fetch("/api/admin/cars/save", { method: "POST", body: fd });
@@ -878,6 +1019,7 @@
       pwdInput.value = "";
       document.getElementById("adminLoginBox").style.display = "none";
       document.getElementById("adminContent").style.display = "block";
+      updateDbBadge();
       syncAdminSettingsInputs();
       renderAdminCarsList();
       renderBookings((await res.json()).bookings);
